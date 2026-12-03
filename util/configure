@@ -60,7 +60,7 @@ if ($OS =~ /solaris|sunos/i) {
 } elsif ($OS =~ /^(?:openbsd|netbsd|dragonfly)$/) {
     $platform = 'bsd';
 
-} elsif ($OS eq 'msys') {
+} elsif ($OS eq 'msys' || $OS eq 'cygwin') {
     $platform = 'msys';
 
 } else {
@@ -751,6 +751,13 @@ _END_
             $luajit_xcflags .= " -fno-stack-check";
         }
 
+        # NOTE: Do NOT add -DLUA_CORE here for msys.
+        # Every LuaJIT .c source file already has `#define LUA_CORE`
+        # at the top, so adding it via XCFLAGS is redundant and only
+        # produces ~80 "LUA_CORE redefined" warnings.
+        # The DLL export is handled by the import library generation
+        # step below (via --out-implib copy or dlltool fallback).
+
         if ($opts->{debug}) {
             $luajit_xcflags .= " -DLUA_USE_APICHECK -DLUA_USE_ASSERT";
 
@@ -834,6 +841,102 @@ _END_
                   . "luaconf.h lua.hpp luajit.h $inc/",
                   $dry_run;
 
+            # nginx ngx_lua module on win32 links with -llua51,
+            # so we need an import library named liblua51.a.
+            # LuaJIT's linker already creates libluajit-5.1.dll.a via
+            # -Wl,--out-implib. Copy that instead of using gendef/dlltool
+            # (which has compatibility issues with the PE format).
+            my $built_implib =
+                File::Spec->catfile("src", "libluajit-5.1.dll.a");
+            my $target_implib =
+                File::Spec->catfile($lib, "liblua51.a");
+
+            if (-f $built_implib && -s $built_implib) {
+                shell "cp $built_implib $target_implib", $dry_run;
+                print "DEBUG: copied $built_implib -> $target_implib\n";
+            } else {
+                print "DEBUG: linker import lib $built_implib not found, "
+                      . "trying fallback...\n";
+
+                # Fallback: create import library from DLL
+                my $dll = File::Spec->catfile($lib, "lua51.dll");
+                if (-f $dll) {
+                    my $def = File::Spec->catfile($lib, "lua51.def");
+
+                    # Method 1: gendef (outputs .def to stdout, must redirect)
+                    # NOTE: do NOT redirect stderr (2>&1) into the .def file
+                    shell "gendef $dll > $def", $dry_run;
+                    if (-f $def) {
+                        my $def_size = -s $def;
+                        print "DEBUG: gendef produced $def ($def_size bytes)\n";
+                        if ($def_size > 128) {
+                            shell "dlltool -m i386:x86-64 -d $def "
+                                  . "-D $dll -l $target_implib", $dry_run;
+                        } else {
+                            print "DEBUG: $def too small, trying raw dump\n";
+                            # Show what gendef actually produced
+                            shell "cat $def", $dry_run;
+                        }
+                    }
+
+                    # Method 2: Extract exports from DLL using objdump.
+                    # dlltool --export-all-symbols works with object
+                    # files, not with -D DLL input. Use objdump -p to
+                    # read the PE export table and build a .def file.
+                    if (!-f $target_implib || !-s $target_implib) {
+                        print "DEBUG: gendef approach failed, "
+                              . "extracting exports with objdump\n";
+                        open(my $objdump, '-|',
+                             "objdump -p $dll 2>/dev/null")
+                            or warn "Cannot run objdump: $!";
+                        if ($objdump) {
+                            open(my $deffh, '>', $def)
+                                or die "Cannot write $def: $!";
+                            print $deffh "EXPORTS\n";
+                            my $in_exports = 0;
+                            while (<$objdump>) {
+                                if (/^\s*\[Ordinal\/Name Pointer\] Table$/) {
+                                    $in_exports = 1;
+                                    next;
+                                }
+                                next unless $in_exports;
+                                # Entries are formatted as:
+                                #         [   0] lua_absindex
+                                if (/^\s*\[\s*\d+\]\s+(\S+)/) {
+                                    print $deffh "  $1\n";
+                                    next;
+                                }
+                                # Non-empty, non-ordinal line
+                                # means we've left the table
+                                last if !/^\s*$/;
+                            }
+                            close($objdump);
+                            close($deffh);
+
+                            my $def_size = -s $def;
+                            print "DEBUG: objdump produced $def ("
+                                  . "$def_size bytes)\n";
+                            if ($def_size > 128) {
+                                shell "dlltool -m i386:x86-64 -d $def "
+                                      . "-D $dll -l $target_implib",
+                                      $dry_run;
+                            } else {
+                                print "DEBUG: objdump .def too small, "
+                                      . "dumping:\n";
+                                shell "cat $def", $dry_run;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (-f $target_implib && -s $target_implib) {
+                print "DEBUG: import lib $target_implib ready ("
+                      . (-s $target_implib) . " bytes)\n";
+            } else {
+                warn "WARNING: failed to create $target_implib\n";
+            }
+
         } else {
             shell "${make} install$extra_opts PREFIX=$luajit_prefix "
                   . "DESTDIR=$luajit_root/", $dry_run;
@@ -841,6 +944,22 @@ _END_
             $lib = File::Spec->catfile($luajit_root, $luajit_prefix, "lib");
             $inc = File::Spec->catfile($luajit_root, $luajit_prefix,
                                        "include", "luajit-2.1");
+
+            # Debug: show platform and what's in the lib dir
+            print "DEBUG: \$^O=$OS, platform=$platform\n";
+            print "DEBUG: LuaJIT lib dir ($lib) contents:\n";
+            shell "ls -la $lib/ 2>/dev/null || echo '(lib dir empty or missing)'", $dry_run;
+
+            # nginx ngx_lua module on win32 links with -llua51.
+            # LuaJIT may produce various .a names; find any and copy to liblua51.a.
+            my $cp_cmd = "for f in $lib/libluajit*.a $lib/liblua*.a $lib/lua51*.a; do "
+                       . '[ -f "$f" ] && cp "$f" ' . "$lib/liblua51.a" . ' && '
+                       . 'echo "DEBUG: copied $f -> liblua51.a" && break; done';
+            shell $cp_cmd, $dry_run;
+
+            unless (-f "$lib/liblua51.a") {
+                warn "WARNING: No LuaJIT .a library found in $lib\n";
+            }
         }
 
         push @make_cmds, "cd $root_dir/build/$luajit_src && "
@@ -951,8 +1070,11 @@ _EOC_
 
             if ($platform eq 'msys') {
                 my $luajit_root = File::Spec->rel2abs("luajit-root");
+                # Link directly against the DLL instead of -llua51.
+                # MinGW ld can resolve symbols from .dll files directly,
+                # which is more reliable than gendef/dlltool import libs.
                 $extra_opts .=
-                    " CJSON_LDFLAGS=\"-shared -L$luajit_root -llua51\"";
+                    " CJSON_LDFLAGS=\"-shared $luajit_root/lua51.dll\"";
             }
 
             if ($on_solaris) {
@@ -1013,7 +1135,7 @@ _EOC_
 
             } elsif ($platform eq 'msys') {
                 my $luajit_root = File::Spec->rel2abs("luajit-root");
-                $extra_opts .= " LDFLAGS=\"-shared -L$luajit_root -llua51\"";
+                $extra_opts .= " LDFLAGS=\"-shared $luajit_root/lua51.dll\"";
             }
 
             if (defined $cc) {
@@ -1049,7 +1171,7 @@ _EOC_
 
             if ($platform eq 'msys') {
                 my $luajit_root = File::Spec->rel2abs("luajit-root");
-                $extra_opts .= " LDFLAGS=\"-shared -L$luajit_root -llua51\"";
+                $extra_opts .= " LDFLAGS=\"-shared $luajit_root/lua51.dll\"";
             }
 
             if ($on_solaris) {
@@ -1100,7 +1222,7 @@ _EOC_
 
             if ($platform eq 'msys') {
                 my $luajit_root = File::Spec->rel2abs("luajit-root");
-                $extra_opts .= " LDFLAGS=\"-shared -L$luajit_root -llua51\"";
+                $extra_opts .= " LDFLAGS=\"-shared $luajit_root/lua51.dll\"";
             }
 
             if ($on_solaris) {
