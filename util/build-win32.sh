@@ -1,51 +1,13 @@
 #!/bin/bash
 
-# Prepend MSYS2 /usr/bin to PATH so MSYS2 perl (/usr/bin/perl) is found
-# before MinGW perl (/mingw64/bin/perl). OpenSSL's ./Configure script
-# requires a perl that produces Unix-style paths (forward slashes).
-# The MinGW perl (MSWin32) produces backslash paths and causes Configure to
-# fail with "This perl implementation doesn't produce Unix like paths".
-export PATH="/usr/bin:$PATH"
-
-PCRE=pcre2-10.47
+PCRE=pcre2-10.49
 ZLIB=zlib-1.3.2
-OPENSSL=openssl-3.5.5
+OPENSSL=openssl-3.5.9
 JOBS=12
 
-# 下载函数：用 curl 替代 wget，支持重试和重定向
-download() {
-    local url="$1"
-    local out="$2"
-    curl -fL --retry 5 -C - -o "$out" "$url" 2>&1
-}
-
-if [ ! -f ../$OPENSSL.tar.gz ]; then
-    echo "==> Downloading $OPENSSL..."
-    download "https://github.com/openssl/openssl/releases/download/$OPENSSL/$OPENSSL.tar.gz" ../$OPENSSL.tar.gz
-fi
-if [ ! -f ../$ZLIB.tar.gz ]; then
-    echo "==> Downloading $ZLIB..."
-    download "https://github.com/madler/zlib/releases/download/v1.3.2/$ZLIB.tar.gz" ../$ZLIB.tar.gz
-fi
-if [ ! -f ../$PCRE.tar.gz ]; then
-    echo "==> Downloading $PCRE..."
-    download "https://github.com/PCRE2Project/pcre2/releases/download/$PCRE/$PCRE.tar.gz" ../$PCRE.tar.gz
-fi
-
-# 验证下载文件完整性
-for f in ../$OPENSSL.tar.gz ../$ZLIB.tar.gz ../$PCRE.tar.gz; do
-    if [ ! -f "$f" ]; then
-        echo "ERROR: $f not found!"
-        exit 1
-    fi
-    # 用 tar -tf 验证 gzip/tar 完整性（只列出内容不解压）
-    if ! gzip -t "$f" 2>/dev/null; then
-        echo "ERROR: $f is corrupted (gzip check failed), removing and retrying..."
-        rm -f "$f"
-        exit 1
-    fi
-    echo "OK: $f passed integrity check"
-done
+if [ ! -f ../$OPENSSL.tar.gz ]; then wget -O ../$OPENSSL.tar.gz https://github.com/openssl/openssl/releases/download/$OPENSSL/$OPENSSL.tar.gz; fi
+if [ ! -f ../$ZLIB.tar.gz ]; then wget -O ../$ZLIB.tar.gz https://zlib.net/fossils/$ZLIB.tar.gz; fi
+if [ ! -f ../$PCRE.tar.gz ]; then wget -O ../$PCRE.tar.gz https://github.com/PCRE2Project/pcre2/releases/download/$PCRE/$PCRE.tar.gz; fi
 
 rm -rf objs || exit 1
 mkdir -p objs/lib || exit 1

@@ -63,3 +63,12 @@ jobs:
           cd "openresty-$(./util/ver)"
           bash ./util/build-win32.sh
           ./nginx.exe -V 2>&1
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openresty-windows-${{ matrix.host_arch }}
+          path: |
+            openresty-*/nginx.exe
+            openresty-*/lua51.dll
+          if-no-files-found: error
+          retention-days: 90
